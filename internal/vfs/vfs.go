@@ -26,6 +26,7 @@ type node struct {
 	content  []byte
 	children map[string]*node
 	attrs    uint32 // chattr/lsattr 属性位（不含默认的 e），见 attr.go
+	link     string // 非空表示符号链接，值为链接目标（绝对路径或相对路径）
 }
 
 // 全局容量预算：防攻击者通过 touch/mkdir/wget/echo 无限创建节点与内容，
@@ -304,11 +305,22 @@ func splitPath(path string) []string {
 	return strings.Split(clean, "/")
 }
 
-// walkPath 沿路径逐段导航，支持 "." 与 ".." 语义：
-// "." 停留当前节点，".." 向父级回溯（根目录的 ".." 仍为根目录，与真实系统一致）。
+// maxSymlinkDepth 符号链接跟随深度上限（防 A→B→A 循环）
+const maxSymlinkDepth = 16
+
+// walkPath 沿路径逐段导航，支持 "." 与 ".." 语义以及符号链接跟随：
+// "." 停留当前节点，".." 向父级回溯（根目录的 ".." 仍为根目录）。
+// 路径中间段或末段若是符号链接，解析到目标节点（深度上限 16，超限视为不存在）。
 // 返回最终节点；任意段不存在返回 ok=false。
 func (fs *FileSystem) walkPath(path string) (*node, bool) {
-	parts := splitPath(path)
+	return fs.walkPathDepth(path, 0)
+}
+
+func (fs *FileSystem) walkPathDepth(pathStr string, depth int) (*node, bool) {
+	if depth > maxSymlinkDepth {
+		return nil, false
+	}
+	parts := splitPath(pathStr)
 	cur := fs.root
 	var stack []*node // 记录经过的父节点，供 ".." 回溯
 	for _, p := range parts {
@@ -326,17 +338,41 @@ func (fs *FileSystem) walkPath(path string) (*node, bool) {
 		if !ok {
 			return nil, false
 		}
+		// 跟随符号链接：相对目标以链接所在目录为基准解析
+		if next.link != "" {
+			target := next.link
+			if !strings.HasPrefix(target, "/") {
+				dirPath := "/" + strings.Join(partNames(stack), "/")
+				target = path.Join(dirPath, target)
+			}
+			resolved, ok := fs.walkPathDepth(target, depth+1)
+			if !ok {
+				return nil, false
+			}
+			next = resolved
+		}
 		stack = append(stack, cur)
 		cur = next
 	}
 	return cur, true
 }
 
+// partNames 从父节点栈还原各段名字（根节点 "/" 跳过）
+func partNames(stack []*node) []string {
+	names := make([]string, 0, len(stack))
+	for _, n := range stack {
+		if n.name != "/" {
+			names = append(names, n.name)
+		}
+	}
+	return names
+}
+
 func (fs *FileSystem) resolve(path string) (*node, bool) {
 	return fs.walkPath(path)
 }
 
-// Resolve 返回路径对应节点（对外只读视图）
+// Resolve 返回路径对应节点（对外只读视图），跟随符号链接
 func (fs *FileSystem) Resolve(path string) (info FileInfo, ok bool) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -345,6 +381,77 @@ func (fs *FileSystem) Resolve(path string) (info FileInfo, ok bool) {
 		return FileInfo{}, false
 	}
 	return n.info(), true
+}
+
+// Lstat 返回路径自身信息（不跟随符号链接），供 ls -l 显示链接目标
+func (fs *FileSystem) Lstat(path string) (info FileInfo, ok bool) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	parts := splitPath(path)
+	if len(parts) == 0 {
+		return FileInfo{}, false
+	}
+	cur := fs.root
+	for _, p := range parts[:len(parts)-1] {
+		next, exists := cur.children[p]
+		if !exists {
+			return FileInfo{}, false
+		}
+		cur = next
+	}
+	n, exists := cur.children[parts[len(parts)-1]]
+	if !exists {
+		return FileInfo{}, false
+	}
+	return n.info(), true
+}
+
+// Symlink 创建符号链接 linkPath → target（target 原样保存，可为相对路径）
+func (fs *FileSystem) Symlink(target, linkPath string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	parent, name, ok := fs.locateNode(linkPath)
+	if !ok {
+		return fmt.Errorf("no such file or directory")
+	}
+	if _, exists := parent.children[name]; exists {
+		return fmt.Errorf("file exists")
+	}
+	if fs.totalNodes >= maxTotalNodes {
+		return fmt.Errorf("filesystem node limit reached (%d)", maxTotalNodes)
+	}
+	parent.children[name] = &node{
+		name: name, perm: "lrwxrwxrwx", owner: "root", group: "root",
+		size: int64(len(target)), mtime: time.Now(), link: target,
+	}
+	fs.totalNodes++
+	return nil
+}
+
+// Readlink 读取符号链接目标（不跟随）。路径不是链接时返回错误
+func (fs *FileSystem) Readlink(path string) (string, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	parts := splitPath(path)
+	if len(parts) == 0 {
+		return "", fmt.Errorf("invalid path")
+	}
+	cur := fs.root
+	for _, p := range parts[:len(parts)-1] {
+		next, exists := cur.children[p]
+		if !exists {
+			return "", fmt.Errorf("no such file or directory")
+		}
+		cur = next
+	}
+	n, exists := cur.children[parts[len(parts)-1]]
+	if !exists {
+		return "", fmt.Errorf("no such file or directory")
+	}
+	if n.link == "" {
+		return "", fmt.Errorf("invalid argument")
+	}
+	return n.link, nil
 }
 
 // List 列出目录内容，返回排序后的条目
@@ -933,8 +1040,9 @@ type FileInfo struct {
 	Group string
 	Size  int64
 	Mtime time.Time
+	Link  string // 非空表示符号链接，值为目标
 }
 
 func (n *node) info() FileInfo {
-	return FileInfo{Name: n.name, IsDir: n.isDir, Perm: n.perm, Owner: n.owner, Group: n.group, Size: n.size, Mtime: n.mtime}
+	return FileInfo{Name: n.name, IsDir: n.isDir, Perm: n.perm, Owner: n.owner, Group: n.group, Size: n.size, Mtime: n.mtime, Link: n.link}
 }

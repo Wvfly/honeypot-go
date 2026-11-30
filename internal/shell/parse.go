@@ -45,10 +45,20 @@ func (e *Executor) runAST(ctx *execCtx, cwd, raw string) (string, int, []byte, b
 // runStmt 执行一条语句（处理 !、后台、子 shell、&&/||/|）
 func (e *Executor) runStmt(ctx *execCtx, cwd string, stmt *syntax.Stmt, out []byte) (string, int, []byte) {
 	if stmt.Background {
-		// 后台执行 &：简化——同步执行，输出照常合并
+		// 后台执行 &：本仿真无真实并发，同步执行完输出照常合并，同时登记一条伪进程，
+		// 让 jobs/kill/pkill 有状态可查（输出里会带上 [N] PID 提示，与真实 bash 一致）。
 		s := *stmt
 		s.Background = false
-		return e.runStmt(ctx, cwd, &s, out)
+		nc, code, o := e.runStmt(ctx, cwd, &s, out)
+		// 用 AST 还原命令文本（而非输出），让 jobs 能显示后台命令名
+		var sb strings.Builder
+		printer := syntax.NewPrinter()
+		_ = printer.Print(&sb, &s)
+		cmdText := strings.TrimSpace(sb.String())
+		pid := e.addBgProc(ctx.sessionID, cmdText)
+		n := len(e.listBgProcs(ctx.sessionID))
+		o = append(o, []byte(fmt.Sprintf("[%d] %d\n", n, pid))...)
+		return nc, code, o
 	}
 	var code int
 	switch cmd := stmt.Cmd.(type) {
@@ -87,12 +97,136 @@ func (e *Executor) runStmt(ctx *execCtx, cwd string, stmt *syntax.Stmt, out []by
 		}
 		ctx.depth--
 
+	case *syntax.IfClause:
+		cwd, code, out = e.runIf(ctx, cwd, cmd, out)
+
+	case *syntax.ForClause:
+		cwd, code, out = e.runFor(ctx, cwd, cmd, out)
+
+	case *syntax.WhileClause:
+		cwd, code, out = e.runWhile(ctx, cwd, cmd, out)
+
+	case *syntax.DeclClause:
+		cwd, code, out = e.runDecl(ctx, cwd, cmd, out)
+
 	default:
-		// 其他语句类型（if/for/赋值等）：简单忽略
+		// 其余语句类型（case/select/函数定义等）：忽略
 		code = 0
 	}
 	if stmt.Negated {
 		code = flipCode(code)
+	}
+	return cwd, code, out
+}
+
+// runDecl 执行 export/readonly/declare/local/typeset 声明语句：
+// 把每个 Assign 展开后写入会话变量（本仿真不区分 local/global 与 readonly）。
+func (e *Executor) runDecl(ctx *execCtx, cwd string, decl *syntax.DeclClause, out []byte) (string, int, []byte) {
+	variant := decl.Variant.Value
+	var outArgs []string
+	for _, as := range decl.Args {
+		if as.Name == nil {
+			continue
+		}
+		value := ""
+		if as.Value != nil {
+			v, err := e.expandWord(ctx, cwd, as.Value)
+			if err == nil {
+				value = v
+			}
+		}
+		outArgs = append(outArgs, as.Name.Value+"="+value)
+	}
+	switch variant {
+	case "export":
+		out = append(out, e.exportCmd(ctx, outArgs)...)
+	case "readonly", "declare", "local", "typeset", "nameref":
+		// 这些声明在本仿真里等价于设置会话变量
+		for _, a := range outArgs {
+			if i := strings.Index(a, "="); i > 0 {
+				e.setVar(ctx.sessionID, a[:i], a[i+1:])
+			}
+		}
+	}
+	return cwd, 0, out
+}
+
+// maxLoopIter 循环最大迭代次数：防攻击者写死循环 `while true; do ...` 占满会话
+const maxLoopIter = 1000
+
+// runStmts 顺序执行一组语句，返回最后的 cwd/code/out
+func (e *Executor) runStmts(ctx *execCtx, cwd string, stmts []*syntax.Stmt, out []byte) (string, int, []byte) {
+	code := 0
+	for _, s := range stmts {
+		cwd, code, out = e.runStmt(ctx, cwd, s, out)
+	}
+	return cwd, code, out
+}
+
+// runIf 执行 if/elif/else：先跑 Cond，按退出码选 Then 或 Else 分支
+func (e *Executor) runIf(ctx *execCtx, cwd string, clause *syntax.IfClause, out []byte) (string, int, []byte) {
+	var condCode int
+	for _, s := range clause.Cond {
+		cwd, condCode, out = e.runStmt(ctx, cwd, s, out)
+	}
+	if condCode == 0 {
+		return e.runStmts(ctx, cwd, clause.Then, out)
+	}
+	if clause.Else != nil {
+		return e.runIf(ctx, cwd, clause.Else, out)
+	}
+	return cwd, 0, out
+}
+
+// runFor 执行 for 循环：WordIter（for x in a b c）与 CStyleLoop（for ((...))）
+func (e *Executor) runFor(ctx *execCtx, cwd string, clause *syntax.ForClause, out []byte) (string, int, []byte) {
+	code := 0
+	switch loop := clause.Loop.(type) {
+	case *syntax.WordIter:
+		if loop.Name == nil {
+			return cwd, 0, out
+		}
+		items := loop.Items
+		if len(items) == 0 {
+			// for x in "$@"：无位置参数，循环体不执行
+			return cwd, 0, out
+		}
+		for i, w := range items {
+			if i >= maxLoopIter {
+				break
+			}
+			val, err := e.expandWord(ctx, cwd, w)
+			if err != nil {
+				continue
+			}
+			e.setVar(ctx.sessionID, loop.Name.Value, val)
+			cwd, code, out = e.runStmts(ctx, cwd, clause.Do, out)
+		}
+	case *syntax.CStyleLoop:
+		// C 风格 for：本仿真不解析算术表达式，最多执行有限次以防卡死
+		for i := 0; i < 100 && i < maxLoopIter; i++ {
+			cwd, code, out = e.runStmts(ctx, cwd, clause.Do, out)
+		}
+	}
+	return cwd, code, out
+}
+
+// runWhile 执行 while/until 循环：每次先跑 Cond，按退出码决定是否继续，带迭代上限
+func (e *Executor) runWhile(ctx *execCtx, cwd string, clause *syntax.WhileClause, out []byte) (string, int, []byte) {
+	code := 0
+	for i := 0; i < maxLoopIter; i++ {
+		var condCode int
+		for _, s := range clause.Cond {
+			cwd, condCode, out = e.runStmt(ctx, cwd, s, out)
+		}
+		shouldRun := condCode == 0
+		if clause.Until {
+			shouldRun = !shouldRun
+		}
+		if !shouldRun {
+			break
+		}
+		cwd, code, out = e.runStmts(ctx, cwd, clause.Do, out)
 	}
 	return cwd, code, out
 }
@@ -123,7 +257,7 @@ func (e *Executor) runPipeChain(ctx *execCtx, cwd string, stmts []*syntax.Stmt, 
 		bin := stripPath(args[0])
 		if i > 0 && isFilter(bin) {
 			// 下游过滤命令：处理上游输出
-			buf = e.runFilter(cwd, bin, args[1:], buf)
+			buf = e.runFilter(ctx, cwd, bin, args[1:], buf)
 			continue
 		}
 		// 首段或非过滤段：正常执行
@@ -134,11 +268,26 @@ func (e *Executor) runPipeChain(ctx *execCtx, cwd string, stmts []*syntax.Stmt, 
 	return cwd, code, out
 }
 
-// runCall 展开参数并执行单条命令；处理重定向(>/>>)
+// runCall 展开参数并执行单条命令；处理前缀赋值、重定向(>/>>)
 func (e *Executor) runCall(ctx *execCtx, cwd string, call *syntax.CallExpr, redirs []*syntax.Redirect, out []byte) (string, int, []byte) {
+	// 前缀赋值（FOO=bar cmd 或纯 FOO=bar）：展开后写入会话变量
+	for _, as := range call.Assigns {
+		if as.Name == nil {
+			continue
+		}
+		name := as.Name.Value
+		value := ""
+		if as.Value != nil {
+			v, verr := e.expandWord(ctx, cwd, as.Value)
+			if verr == nil {
+				value = v
+			}
+		}
+		e.setVar(ctx.sessionID, name, value)
+	}
 	args, err := e.expandArgs(ctx, cwd, call)
 	if err != nil || len(args) == 0 {
-		return cwd, 0, out
+		return cwd, 0, out // 纯赋值语句：已写入变量，无输出
 	}
 	var code int
 	prefix := len(out)
@@ -181,6 +330,15 @@ func (e *Executor) expandArgs(ctx *execCtx, cwd string, call *syntax.CallExpr) (
 func (e *Executor) expandConfig(ctx *execCtx, cwd string) *expand.Config {
 	return &expand.Config{
 		Env: expand.FuncEnviron(func(name string) string {
+			// 特殊变量（上次退出码/shell PID/位置参数个数）由解释器维护，
+			// 不允许 export 覆盖；其余名字先看会话变量，再回落到内置环境。
+			switch name {
+			case "?", "$", "#":
+			default:
+				if v, ok := e.getVar(ctx.sessionID, name); ok {
+					return v
+				}
+			}
 			switch name {
 			case "HOME": // 当前登录用户的家目录（固定值，而非当前目录）
 				return ctx.user.Home
@@ -271,7 +429,7 @@ func isFilter(bin string) bool {
 }
 
 // runFilter 对输入应用过滤命令；cwd 供 tee 等写文件命令使用
-func (e *Executor) runFilter(cwd, bin string, args []string, input []byte) []byte {
+func (e *Executor) runFilter(ctx *execCtx, cwd, bin string, args []string, input []byte) []byte {
 	lines := strings.Split(strings.TrimRight(string(input), "\n"), "\n")
 	if len(input) == 0 || (len(lines) == 1 && lines[0] == "") {
 		lines = nil
@@ -539,16 +697,30 @@ func (e *Executor) runFilter(cwd, bin string, args []string, input []byte) []byt
 		return []byte(fmt.Sprintf("%x  -\n", h.Sum(nil)))
 
 	case "strings":
-		// 简化：仅保留可打印 ASCII 行（长度 >= 4）
+		// 从字节流中提取连续可打印 ASCII 串（长度 >= 4），而非按行过滤。
+		minLen := 4
+		for _, a := range args {
+			if strings.HasPrefix(a, "-n") {
+				minLen = atoi(strings.TrimPrefix(a, "-n"))
+				if strings.TrimPrefix(a, "-n") == "" {
+					minLen = 4
+				}
+			}
+		}
 		var strOut []string
-		for _, l := range lines {
-			if l == "" {
-				continue
+		var cur strings.Builder
+		for _, ch := range input {
+			if (ch >= 0x20 && ch <= 0x7e) || ch == '\t' {
+				cur.WriteByte(ch)
+			} else {
+				if cur.Len() >= minLen {
+					strOut = append(strOut, cur.String())
+				}
+				cur.Reset()
 			}
-			clean := printableOnly(l)
-			if len(clean) >= 4 {
-				strOut = append(strOut, clean)
-			}
+		}
+		if cur.Len() >= minLen {
+			strOut = append(strOut, cur.String())
 		}
 		return []byte(strings.Join(strOut, "\n") + maybeNL(strOut))
 
@@ -566,8 +738,17 @@ func (e *Executor) runFilter(cwd, bin string, args []string, input []byte) []byt
 		return input
 
 	case "xargs":
-		// 简化：无参数 xargs 直接回显输入（echo 语义）
-		return input
+		if len(args) == 0 {
+			return input
+		}
+		// 把上游输入按空白拆成参数，附加到 xargs 后的命令执行一次。
+		words := strings.Fields(string(input))
+		if len(words) == 0 {
+			return nil
+		}
+		fullArgs := append(append([]string(nil), args...), words...)
+		_, _, o := e.execOne(ctx, cwd, fullArgs, nil)
+		return o
 	}
 	return input
 }
@@ -603,7 +784,7 @@ func stripPath(bin string) string {
 
 // filterCmd 单命令执行过滤命令（grep/head/tail/wc/sort/uniq + 文件参数），
 // 无 stdin 时读取 VFS 文件作为输入。
-func (e *Executor) filterCmd(cwd, bin string, args []string) []byte {
+func (e *Executor) filterCmd(ctx *execCtx, cwd, bin string, args []string) []byte {
 	var paths []string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
@@ -620,7 +801,7 @@ func (e *Executor) filterCmd(cwd, bin string, args []string) []byte {
 			data = append(data, b...)
 		}
 	}
-	return e.runFilter(cwd, bin, args, data)
+	return e.runFilter(ctx, cwd, bin, args, data)
 }
 
 // --- 辅助函数 ---

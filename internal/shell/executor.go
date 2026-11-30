@@ -1,12 +1,16 @@
 package shell
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,13 +38,194 @@ type Executor struct {
 	// 会话 cwd 快照：供 vnet 的 wget/curl 落盘解析相对路径。
 	cwdMu  sync.Mutex
 	cwdMap map[string]string
+
+	// 会话级伪进程表：& 后台命令注册进来，jobs/kill/pkill 查询与清理。
+	procsMu sync.Mutex
+	procs   map[string][]bgProc
+}
+
+// bgProc 伪后台进程（本仿真不真起 goroutine，同步执行完后登记一条记录）
+type bgProc struct {
+	pid int
+	cmd string
+}
+
+func (e *Executor) addBgProc(sessionID, cmd string) int {
+	e.procsMu.Lock()
+	defer e.procsMu.Unlock()
+	pid := 5000 + len(e.procs[sessionID])*7 + (int(sessionPidNumber(sessionID)) % 500)
+	e.procs[sessionID] = append(e.procs[sessionID], bgProc{pid: pid, cmd: cmd})
+	return pid
+}
+
+func (e *Executor) listBgProcs(sessionID string) []bgProc {
+	e.procsMu.Lock()
+	defer e.procsMu.Unlock()
+	return append([]bgProc(nil), e.procs[sessionID]...)
+}
+
+// killBgProc 按 PID 或 %N 作业号终止，返回是否命中
+func (e *Executor) killBgProc(sessionID, target string) bool {
+	e.procsMu.Lock()
+	defer e.procsMu.Unlock()
+	procs := e.procs[sessionID]
+	idx := -1
+	if strings.HasPrefix(target, "%") {
+		n, err := strconv.Atoi(target[1:])
+		if err == nil && n >= 1 && n <= len(procs) {
+			idx = n - 1
+		}
+	} else if pid, err := strconv.Atoi(target); err == nil {
+		for i, p := range procs {
+			if p.pid == pid {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	e.procs[sessionID] = append(procs[:idx], procs[idx+1:]...)
+	return true
+}
+
+// killBgByName 按命令名匹配终止，返回终止的个数
+func (e *Executor) killBgByName(sessionID, name string) int {
+	e.procsMu.Lock()
+	defer e.procsMu.Unlock()
+	procs := e.procs[sessionID]
+	var kept []bgProc
+	n := 0
+	for _, p := range procs {
+		if strings.Contains(p.cmd, name) {
+			n++
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	e.procs[sessionID] = kept
+	return n
+}
+
+// sessionPidNumber 把字符串会话 PID 转回整数（用于生成稳定的伪进程号）
+func sessionPidNumber(sessionID string) uint32 {
+	h := fnv.New32a()
+	h.Write([]byte(sessionID))
+	return h.Sum32()
 }
 
 // sessionState 单个会话的跨命令状态
 type sessionState struct {
 	lastCode int
 	history  []string
-	user     Identity // 登录身份（SetUser 写入；零值表示未绑定，按 root 处理）
+	user     Identity          // 登录身份（SetUser 写入；零值表示未绑定，按 root 处理）
+	vars     map[string]string // export/unset 维护的会话变量，变量展开时优先于内置环境
+	aliases  map[string]string // alias/unalias 维护的命令别名，execOne 执行前展开
+}
+
+// getVar 读取会话变量（存在且非空值才命中；空值变量视为已设置但取值为空）
+func (e *Executor) getVar(sessionID, name string) (string, bool) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	if st := e.states[sessionID]; st != nil {
+		v, ok := st.vars[name]
+		return v, ok
+	}
+	return "", false
+}
+
+// setVar 设置会话变量
+func (e *Executor) setVar(sessionID, name, value string) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	st := e.states[sessionID]
+	if st == nil {
+		st = &sessionState{}
+		e.states[sessionID] = st
+	}
+	if st.vars == nil {
+		st.vars = map[string]string{}
+	}
+	st.vars[name] = value
+}
+
+// unsetVars 删除会话变量
+func (e *Executor) unsetVars(sessionID string, names ...string) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	if st := e.states[sessionID]; st != nil {
+		for _, n := range names {
+			delete(st.vars, n)
+		}
+	}
+}
+
+// allVars 返回会话变量快照（供 env 命令输出）
+func (e *Executor) allVars(sessionID string) map[string]string {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	st := e.states[sessionID]
+	if st == nil || len(st.vars) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(st.vars))
+	for k, v := range st.vars {
+		out[k] = v
+	}
+	return out
+}
+
+// getAlias 读取命令别名
+func (e *Executor) getAlias(sessionID, name string) (string, bool) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	if st := e.states[sessionID]; st != nil {
+		v, ok := st.aliases[name]
+		return v, ok
+	}
+	return "", false
+}
+
+// setAlias 设置命令别名
+func (e *Executor) setAlias(sessionID, name, value string) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	st := e.states[sessionID]
+	if st == nil {
+		st = &sessionState{}
+		e.states[sessionID] = st
+	}
+	if st.aliases == nil {
+		st.aliases = map[string]string{}
+	}
+	st.aliases[name] = value
+}
+
+// unsetAliases 删除命令别名
+func (e *Executor) unsetAliases(sessionID string, names ...string) {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	if st := e.states[sessionID]; st != nil {
+		for _, n := range names {
+			delete(st.aliases, n)
+		}
+	}
+}
+
+// allAliases 返回别名快照（供 alias 无参列出）
+func (e *Executor) allAliases(sessionID string) map[string]string {
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+	st := e.states[sessionID]
+	if st == nil || len(st.aliases) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(st.aliases))
+	for k, v := range st.aliases {
+		out[k] = v
+	}
+	return out
 }
 
 // execCtx 单次 Execute 的执行上下文：承载会话 ID、命令替换/子 shell 嵌套深度、
@@ -72,6 +257,7 @@ func New(fs *vfs.FileSystem, bus *event.Bus, hostname string, logger *slog.Logge
 		vnet:     vnet.New(bus, logger),
 		states:   map[string]*sessionState{},
 		cwdMap:   map[string]string{},
+		procs:    map[string][]bgProc{},
 	}
 	// wget/curl 下载内容落盘到虚拟文件系统（经 WriteFile 的父目录可写/大小上限校验）
 	e.vnet.SetDownload(e.fs.WriteFile, e.cwdFor)
@@ -103,6 +289,9 @@ func (e *Executor) RemoveSession(sessionID string) {
 	e.cwdMu.Lock()
 	delete(e.cwdMap, sessionID)
 	e.cwdMu.Unlock()
+	e.procsMu.Lock()
+	delete(e.procs, sessionID)
+	e.procsMu.Unlock()
 }
 
 // AddHistory 追加一条命令到会话历史（去空、去连续重复、超上限丢弃最旧）
@@ -428,12 +617,8 @@ func (e *Executor) execOne(ctx *execCtx, cwd string, args []string, out []byte) 
 		}
 		hist := e.History(ctx.sessionID)
 		var hb strings.Builder
-		if len(hist) == 0 {
-			hb.WriteString("    1  ls -la\n    2  whoami\n    3  cat /etc/passwd\n")
-		} else {
-			for i, c := range hist {
-				fmt.Fprintf(&hb, "%5d  %s\n", i+1, c)
-			}
+		for i, c := range hist {
+			fmt.Fprintf(&hb, "%5d  %s\n", i+1, c)
 		}
 		return cwd, 0, append(out, []byte(hb.String())...)
 	case "true":
@@ -443,12 +628,24 @@ func (e *Executor) execOne(ctx *execCtx, cwd string, args []string, out []byte) 
 	case "exit", "logout":
 		return cwd, 0, out
 	case "grep", "egrep", "fgrep", "head", "tail", "wc", "sort", "uniq", "awk", "sed", "cut", "tr", "base64", "strings", "tee", "xargs", "sha256sum", "md5sum":
-		return cwd, 0, append(out, e.filterCmd(cwd, bin, rest)...)
+		return cwd, 0, append(out, e.filterCmd(ctx, cwd, bin, rest)...)
 	case "env":
 		return cwd, 0, append(out, e.envCmd(ctx, cwd)...)
 	case "export":
-		// 仿真：export FOO=bar 静默成功（会话内保留留待后续增强）
-		return cwd, 0, out
+		return cwd, 0, append(out, e.exportCmd(ctx, rest)...)
+	case "unset":
+		return cwd, 0, append(out, e.unsetCmd(ctx, rest)...)
+	case "alias":
+		return cwd, 0, append(out, e.aliasCmd(ctx, rest)...)
+	case "unalias":
+		return cwd, 0, append(out, e.unaliasCmd(ctx, rest)...)
+	case "read":
+		code, o := e.readCmd(ctx, rest)
+		return cwd, code, append(out, o...)
+	case "type":
+		return cwd, 0, append(out, e.typeCmd(ctx, rest)...)
+	case "command":
+		return cwd, 0, append(out, e.commandCmd(ctx, rest)...)
 	case "set":
 		return cwd, 0, append(out, e.envCmd(ctx, cwd)...)
 	case "which":
@@ -461,6 +658,66 @@ func (e *Executor) execOne(ctx *execCtx, cwd string, args []string, out []byte) 
 		return cwd, 0, append(out, []byte(dfText)...)
 	case "mount":
 		return cwd, 0, append(out, []byte(mountText)...)
+	case "lscpu":
+		return cwd, 0, append(out, lscpuCmd()...)
+	case "nproc":
+		return cwd, 0, append(out, nprocCmd()...)
+	case "lsblk":
+		return cwd, 0, append(out, lsblkCmd()...)
+	case "getent":
+		return cwd, 0, append(out, e.getentCmd(cwd, rest)...)
+	case "basename":
+		return cwd, 0, append(out, basenameCmd(rest)...)
+	case "dirname":
+		return cwd, 0, append(out, dirnameCmd(rest)...)
+	case "readlink":
+		return cwd, 0, append(out, e.readlinkCmd(cwd, rest)...)
+	case "realpath":
+		return cwd, 0, append(out, e.realpathCmd(cwd, rest)...)
+	case "seq":
+		return cwd, 0, append(out, seqCmd(rest)...)
+	case "nl":
+		return cwd, 0, append(out, e.nlCmd(cwd, rest)...)
+	case "diff":
+		return cwd, 0, append(out, e.diffCmd(cwd, rest)...)
+	case "paste":
+		return cwd, 0, append(out, e.pasteCmd(cwd, rest)...)
+	case "join":
+		return cwd, 0, append(out, e.joinCmd(cwd, rest)...)
+	case "comm":
+		return cwd, 0, append(out, e.commCmd(cwd, rest)...)
+	case "expr":
+		return cwd, 0, append(out, exprCmd(rest)...)
+	case "bc":
+		return cwd, 0, append(out, bcCmd(rest)...)
+	case "dd":
+		return cwd, 0, append(out, e.ddCmd(cwd, rest)...)
+	case "groupadd":
+		return cwd, 0, append(out, e.groupaddCmd(rest)...)
+	case "groupdel":
+		return cwd, 0, append(out, e.groupdelCmd(rest)...)
+	case "groupmod":
+		return cwd, 0, append(out, e.groupmodCmd(rest)...)
+	case "reboot", "halt", "poweroff", "shutdown":
+		return cwd, 0, append(out, powerCmd(bin, rest)...)
+	case "ssh-keygen":
+		return cwd, 0, append(out, e.sshKeygenCmd(cwd, rest)...)
+	case "sleep":
+		return cwd, 0, append(out, sleepCmd(rest)...)
+	case "zip":
+		return cwd, 0, append(out, e.zipCmd(cwd, rest)...)
+	case "unzip":
+		return cwd, 0, append(out, e.unzipCmd(cwd, rest)...)
+	case "bzip2", "bunzip2":
+		return cwd, 0, append(out, e.bzip2Cmd(cwd, rest)...)
+	case "xz", "unxz":
+		return cwd, 0, append(out, e.xzCmd(cwd, rest)...)
+	case "nohup":
+		code, o := e.nohupCmd(ctx, cwd, rest)
+		return cwd, code, append(out, o...)
+	case "timeout":
+		code, o := e.timeoutCmd(ctx, cwd, rest)
+		return cwd, code, append(out, o...)
 	case "sudo":
 		return cwd, 0, append(out, e.sudoCmd(ctx, cwd, rest)...)
 	case "su":
@@ -479,14 +736,19 @@ func (e *Executor) execOne(ctx *execCtx, cwd string, args []string, out []byte) 
 		return cwd, 0, append(out, []byte(lastlogText)...)
 	case "w":
 		return cwd, 0, append(out, wText(ctx.user)...)
-	case "kill", "jobs", "ln", "pkill", "killall":
-		// pkill/killall：仿真环境没有真实后台进程表可查，静默成功
-		// （与真实 pkill 默认无输出的行为一致）。
-		return cwd, 0, out
-	case "vi", "vim", "nano", "screen", "tmux":
-		// 无真实全屏/模态编辑器或终端复用器，静默返回——与 runInterpreter
-		// 对纯交互调用（无内联代码）的简化处理保持一致，见该函数注释。
-		return cwd, 0, out
+	case "ln":
+		return cwd, 0, append(out, e.lnCmd(ctx, cwd, rest)...)
+	case "jobs":
+		return cwd, 0, append(out, e.jobsCmd(ctx)...)
+	case "kill":
+		return cwd, 0, append(out, e.killCmd(ctx, rest)...)
+	case "pkill", "killall":
+		code, o := e.pkillCmd(ctx, rest)
+		return cwd, code, append(out, o...)
+	case "vi", "vim", "nano":
+		return cwd, 0, append(out, e.editorCmd(cwd, rest)...)
+	case "screen", "tmux":
+		return cwd, 0, append(out, tmuxCmd(bin, rest)...)
 	case "chattr":
 		o, c := e.chattrCmd(ctx, cwd, rest)
 		return cwd, c, append(out, o...)
@@ -560,9 +822,11 @@ func (e *Executor) execOne(ctx *execCtx, cwd string, args []string, out []byte) 
 	}
 }
 
-// runInterpreter 仿真解释器执行：提取 -c/-e 内联代码并递归执行一次（使副作用落入
-// VFS/vnet 检测），但丢弃其输出与 cwd 变更（解释器子进程不影响父 shell）。
-// 无内联代码（交互模式/脚本文件路径）时静默成功。嵌套超限时返回错误提示，防递归 DoS。
+// runInterpreter 仿真解释器执行：提取 -c/-e 内联代码并递归执行一次，使 wget/curl/
+// 重定向/触摸文件等副作用落入 VFS 与 vnet 检测。内联代码的输出与退出码丢弃——
+// 非 shell 语言（python/perl/ruby/node）的代码无法用 shell 解析，透传会把
+// `print(1+1)` 误报成 command not found；静默成功是更安全的一致性选择。
+// cwd 变更亦丢弃（解释器子进程不影响父 shell）。嵌套超限时返回错误提示防递归 DoS。
 func (e *Executor) runInterpreter(ctx *execCtx, cwd, bin string, args []string, out []byte) (string, int, []byte) {
 	code := interpreterCode(args)
 	if code == "" {
@@ -672,8 +936,8 @@ func (e *Executor) ls(cwd string, args []string) []byte {
 		}
 		infos, err := e.fs.List(full)
 		if err != nil {
-			// 参数可能是文件本身（ls /etc/passwd）
-			if fi, ok := e.fs.Resolve(full); ok {
+			// 参数可能是文件/符号链接本身（ls /etc/passwd、ls -l /tmp/link）
+			if fi, ok := e.fs.Lstat(full); ok {
 				if len(paths) > 1 {
 					fmt.Fprintf(&b, "%s:\n", p)
 				}
@@ -772,39 +1036,189 @@ func formatLsEntryNamed(f vfs.FileInfo, name string) string {
 	} else {
 		ts = mtime.Format("Jan 02  2006")
 	}
-	return fmt.Sprintf("%s %s %s %8d %s %s", f.Perm, f.Owner, f.Group, size, ts, name)
+	entry := fmt.Sprintf("%s %s %s %8d %s %s", f.Perm, f.Owner, f.Group, size, ts, name)
+	if f.Link != "" {
+		entry += " -> " + f.Link
+	}
+	return entry
 }
 
-// printf 简化实现：支持 %s/%d/%x/%f 等常见格式与 \n \t 转义。
-// 使用 Go 的 fmt 安全处理：多余参数被忽略、缺失参数输出 %!(NOVERB)，不会越界或崩溃。
+// printf 仿真 bash 内建 printf：逐个消耗参数填充格式串，格式用完时循环复用格式，
+// 参数不足时按该转换的零值输出（字符串空、数字 0）。支持 %s/%d/%i/%x/%X/%o/%f/%c/%b%%、
+// 宽度与精度（%5s/%.2f/%05d）以及 \n \t \r \\ \xHH 转义。
 func (e *Executor) printf(args []string) []byte {
 	if len(args) == 0 {
 		return nil
 	}
-	format := args[0]
-	// 转义处理：printf 的 \n \t 由 shell 内建解释，Go 的 Sprintf 不做，先替换占位再还原
-	escaped := strings.NewReplacer(
-		`\n`, "\x00N\x00", `\t`, "\x00T\x00", `\\`, "\x00S\x00",
-	).Replace(format)
-	var vals []any
-	for _, a := range args[1:] {
-		vals = append(vals, a)
+	format := unescapePrintf(args[0])
+	vals := args[1:]
+	var b strings.Builder
+	vi := 0
+	for i := 0; i < len(format); {
+		if format[i] != '%' {
+			b.WriteByte(format[i])
+			i++
+			continue
+		}
+		if i+1 < len(format) && format[i+1] == '%' {
+			b.WriteByte('%')
+			i += 2
+			continue
+		}
+		// 解析 %[flags][width][.precision]verb
+		j := i + 1
+		flags := ""
+		for j < len(format) && strings.ContainsRune("+- #0", rune(format[j])) {
+			flags += string(format[j])
+			j++
+		}
+		width := 0
+		for j < len(format) && format[j] >= '0' && format[j] <= '9' {
+			width = width*10 + int(format[j]-'0')
+			j++
+		}
+		prec := -1
+		if j < len(format) && format[j] == '.' {
+			j++
+			prec = 0
+			for j < len(format) && format[j] >= '0' && format[j] <= '9' {
+				prec = prec*10 + int(format[j]-'0')
+				j++
+			}
+		}
+		if j >= len(format) {
+			b.WriteByte('%')
+			break
+		}
+		verb := format[j]
+		j++
+		arg := ""
+		if vi < len(vals) {
+			arg = vals[vi]
+			vi++
+		}
+		b.WriteString(formatPrintfVerb(verb, arg, flags, width, prec))
+		i = j
 	}
-	out := fmt.Sprintf(escaped, vals...)
-	out = strings.NewReplacer(
-		"\x00N\x00", "\n", "\x00T\x00", "\t", "\x00S\x00", "\\",
-	).Replace(out)
-	return []byte(out)
+	return []byte(b.String())
+}
+
+// unescapePrintf 解释 printf 格式串里的转义序列
+func unescapePrintf(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		case 'r':
+			b.WriteByte('\r')
+		case '\\':
+			b.WriteByte('\\')
+		case '0':
+			b.WriteByte(0)
+		case 'x':
+			if i+2 < len(s) {
+				if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+					b.WriteByte(byte(v))
+					i += 2
+				}
+			}
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// formatPrintfVerb 按单个转换符格式化一个参数
+func formatPrintfVerb(verb byte, arg, flags string, width, prec int) string {
+	var s string
+	switch verb {
+	case 's':
+		s = arg
+		if prec >= 0 && len(s) > prec {
+			s = s[:prec]
+		}
+	case 'b':
+		s = unescapePrintf(arg)
+	case 'c':
+		if arg != "" {
+			s = arg[:1]
+		}
+	case 'd', 'i':
+		n, _ := strconv.ParseInt(arg, 0, 64)
+		s = strconv.FormatInt(n, 10)
+	case 'x':
+		n, _ := strconv.ParseInt(arg, 0, 64)
+		s = strconv.FormatInt(n, 16)
+	case 'X':
+		n, _ := strconv.ParseInt(arg, 0, 64)
+		s = strings.ToUpper(strconv.FormatInt(n, 16))
+	case 'o':
+		n, _ := strconv.ParseInt(arg, 0, 64)
+		s = strconv.FormatInt(n, 8)
+	case 'u':
+		n, _ := strconv.ParseUint(arg, 0, 64)
+		s = strconv.FormatUint(n, 10)
+	case 'f', 'F', 'e', 'E', 'g':
+		f, _ := strconv.ParseFloat(arg, 64)
+		p := 6
+		if prec >= 0 {
+			p = prec
+		}
+		s = strconv.FormatFloat(f, verb, p, 64)
+	default:
+		return "%" + string(verb)
+	}
+	// 数字零填充（%05d），字符串/其他保持空格对齐
+	if width > len(s) {
+		pad := width - len(s)
+		if strings.Contains(flags, "0") && strings.ContainsRune("diouxXfFeEg", rune(verb)) {
+			if strings.HasPrefix(s, "-") {
+				return "-" + strings.Repeat("0", pad) + s[1:]
+			}
+			return strings.Repeat("0", pad) + s
+		}
+		if strings.Contains(flags, "-") {
+			return s + strings.Repeat(" ", pad)
+		}
+		return strings.Repeat(" ", pad) + s
+	}
+	return s
 }
 
 // --- P1 高频侦察命令 ---
 
-// envCmd 输出标准环境（与 expandConfig 保持一致）
+// envCmd 输出标准环境（与 expandConfig 保持一致）+ 会话 export 的变量。
+// 同名时会话变量覆盖内置值（与真实 shell 的 export 行为一致）。
 func (e *Executor) envCmd(ctx *execCtx, cwd string) []byte {
 	u := ctx.user
-	return []byte(fmt.Sprintf("HOME=%s\nHOSTNAME=%s\nLANG=en_US.UTF-8\nLOGNAME=%s\n"+
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nPWD=%s\n"+
-		"SHELL=/bin/bash\nTERM=xterm-256color\nUSER=%s\n", u.Home, e.hostname, u.Name, cwd, u.Name))
+	base := map[string]string{
+		"HOME": u.Home, "HOSTNAME": e.hostname, "LANG": "en_US.UTF-8", "LOGNAME": u.Name,
+		"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PWD":  cwd, "SHELL": "/bin/bash", "TERM": "xterm-256color", "USER": u.Name,
+	}
+	for k, v := range e.allVars(ctx.sessionID) {
+		base[k] = v
+	}
+	keys := make([]string, 0, len(base))
+	for k := range base {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%s\n", k, base[k])
+	}
+	return []byte(b.String())
 }
 
 // knownPaths 常见命令 → 可执行路径（仿真 which）
@@ -826,6 +1240,21 @@ var knownPaths = map[string]string{
 	"systemctl": "/usr/bin/systemctl", "service": "/usr/sbin/service",
 	"iptables": "/usr/sbin/iptables", "ip6tables": "/usr/sbin/ip6tables", "ufw": "/usr/sbin/ufw",
 	"pkill": "/usr/bin/pkill", "killall": "/usr/bin/killall",
+	"unset": "shell builtin", "alias": "shell builtin", "unalias": "shell builtin",
+	"read": "shell builtin", "type": "shell builtin", "command": "shell builtin",
+	"ln": "/bin/ln", "seq": "/usr/bin/seq", "nl": "/usr/bin/nl", "diff": "/usr/bin/diff",
+	"paste": "/usr/bin/paste", "join": "/usr/bin/join", "comm": "/usr/bin/comm",
+	"expr": "/usr/bin/expr", "bc": "/usr/bin/bc", "dd": "/bin/dd",
+	"basename": "/usr/bin/basename", "dirname": "/usr/bin/dirname",
+	"readlink": "/usr/bin/readlink", "realpath": "/usr/bin/realpath",
+	"lscpu": "/usr/bin/lscpu", "nproc": "/usr/bin/nproc", "lsblk": "/usr/bin/lsblk",
+	"getent": "/usr/bin/getent", "groupadd": "/usr/sbin/groupadd",
+	"groupdel": "/usr/sbin/groupdel", "groupmod": "/usr/sbin/groupmod",
+	"reboot": "/sbin/reboot", "shutdown": "/sbin/shutdown", "halt": "/sbin/halt",
+	"poweroff": "/sbin/poweroff", "ssh-keygen": "/usr/bin/ssh-keygen",
+	"sleep": "/bin/sleep", "nohup": "/usr/bin/nohup", "timeout": "/usr/bin/timeout",
+	"zip": "/usr/bin/zip", "unzip": "/usr/bin/unzip", "bzip2": "/bin/bzip2",
+	"bunzip2": "/usr/bin/bunzip2", "xz": "/usr/bin/xz", "unxz": "/usr/bin/unxz",
 }
 
 // whichCmd 仿真 which：返回命令路径；未找到 exit 1（无输出）
@@ -1137,23 +1566,29 @@ func (e *Executor) chmodCmd(cwd string, args []string) []byte {
 		return []byte("chmod: missing operand\n")
 	}
 	mode := args[0]
-	var perm string
-	if strings.HasPrefix(mode, "+") || strings.HasPrefix(mode, "-") {
-		// 符号模式简化：含 x 设执行位，否则清执行位
-		if strings.Contains(mode, "x") {
-			perm = "-rwxr-xr-x"
-		} else {
-			perm = "-rw-r--r--"
-		}
-	} else {
-		perm = octalToPerm(mode)
-	}
+	symbolic := strings.ContainsAny(mode, "+-=")
 	var b strings.Builder
 	for _, t := range args[1:] {
 		if strings.HasPrefix(t, "-") {
 			continue
 		}
 		full := absPath(cwd, t)
+		var perm string
+		if symbolic {
+			cur, ok := e.fs.Resolve(full)
+			if !ok {
+				fmt.Fprintf(&b, "chmod: cannot access '%s': No such file or directory\n", t)
+				continue
+			}
+			newPerm, err := applySymbolicMode(cur.Perm, mode)
+			if err != nil {
+				fmt.Fprintf(&b, "chmod: invalid mode: '%s'\n", mode)
+				continue
+			}
+			perm = newPerm
+		} else {
+			perm = octalToPerm(mode)
+		}
 		if perm == "" {
 			fmt.Fprintf(&b, "chmod: invalid mode: '%s'\n", mode)
 			continue
@@ -1167,6 +1602,90 @@ func (e *Executor) chmodCmd(cwd string, args []string) []byte {
 		}
 	}
 	return []byte(b.String())
+}
+
+// applySymbolicMode 把符号模式（如 u+x、go-w、a=r、+x）应用到当前权限串，
+// 返回新的 10 字符权限串。支持 who=u/g/o/a 组合与 perm=r/w/x 组合，省略 who 视为 a。
+func applySymbolicMode(cur, mode string) (string, error) {
+	if len(cur) < 10 {
+		return "", fmt.Errorf("invalid current mode")
+	}
+	// 当前 rwx 位 → 整数
+	bits := [3]int{}
+	groups := []string{cur[1:4], cur[4:7], cur[7:10]}
+	for i, g := range groups {
+		for j, c := range []byte{'r', 'w', 'x'} {
+			if g[j] == c {
+				bits[i] |= 1 << (2 - j)
+			}
+		}
+	}
+	// 逗号分隔的多段模式
+	for _, seg := range strings.Split(mode, ",") {
+		who, op, perms := "", byte(0), ""
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c == '+' || c == '-' || c == '=' {
+				op = c
+				who = seg[:i]
+				perms = seg[i+1:]
+				break
+			}
+		}
+		if op == 0 {
+			return "", fmt.Errorf("invalid mode")
+		}
+		targets := []int{0, 1, 2}
+		if who != "" && who != "a" {
+			targets = nil
+			for _, w := range who {
+				switch w {
+				case 'u':
+					targets = append(targets, 0)
+				case 'g':
+					targets = append(targets, 1)
+				case 'o':
+					targets = append(targets, 2)
+				case 'a':
+					targets = []int{0, 1, 2}
+				}
+			}
+		}
+		mask := 0
+		for _, p := range perms {
+			switch p {
+			case 'r':
+				mask |= 4
+			case 'w':
+				mask |= 2
+			case 'x':
+				mask |= 1
+			}
+		}
+		for _, t := range targets {
+			switch op {
+			case '+':
+				bits[t] |= mask
+			case '-':
+				bits[t] &^= mask
+			case '=':
+				bits[t] = mask
+			}
+		}
+	}
+	newPerm := string(cur[0])
+	for _, v := range bits {
+		newPerm += fmt.Sprintf("%c%c%c",
+			boolToRune(v&4 != 0, 'r'), boolToRune(v&2 != 0, 'w'), boolToRune(v&1 != 0, 'x'))
+	}
+	return newPerm, nil
+}
+
+func boolToRune(ok bool, r rune) rune {
+	if ok {
+		return r
+	}
+	return '-'
 }
 
 // chownCmd 仿真 chown：chown user[:group] file...
@@ -1517,12 +2036,38 @@ func (e *Executor) gzipCmd(cwd string, args []string, decompress bool) []byte {
 		} else {
 			dstName = t + ".gz"
 		}
+		var result []byte
+		if decompress {
+			zr, err := gzip.NewReader(bytes.NewReader(content))
+			if err != nil {
+				fmt.Fprintf(&b, "gzip: %s: not in gzip format\n", t)
+				continue
+			}
+			result, err = io.ReadAll(zr)
+			_ = zr.Close()
+			if err != nil {
+				fmt.Fprintf(&b, "gzip: %s: unexpected end of file\n", t)
+				continue
+			}
+		} else {
+			var zbuf bytes.Buffer
+			zw := gzip.NewWriter(&zbuf)
+			if _, err := zw.Write(content); err != nil {
+				fmt.Fprintf(&b, "gzip: %s\n", err)
+				continue
+			}
+			if err := zw.Close(); err != nil {
+				fmt.Fprintf(&b, "gzip: %s\n", err)
+				continue
+			}
+			result = zbuf.Bytes()
+		}
 		if toStdout {
-			b.Write(content)
+			b.Write(result)
 			continue
 		}
 		dst := absPath(cwd, dstName)
-		if err := e.fs.WriteFile(dst, content); err != nil {
+		if err := e.fs.WriteFile(dst, result); err != nil {
 			fmt.Fprintf(&b, "gzip: %s\n", err)
 			continue
 		}
